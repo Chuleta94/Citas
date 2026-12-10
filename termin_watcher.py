@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """
-Vigila el portal de citas de Düsseldorf (Fahrerlaubnisbehörde) y te manda un
-correo cuando parece haber citas disponibles para:
+Vigila el portal de citas de Düsseldorf y te manda un correo cuando aparece
+una cita para:
   "Umschreibung ausländischer Führerschein (sonstige Staaten)"
 
-IMPORTANTE: los selectores del portal NO fueron probados contra el sitio real.
-Corre primero con --debug para ver qué hace y qué página alcanza.
+Flujo real del portal (según capturas):
+  Paso 1: pulsar "Fahrerlaubnisbehörde"
+  Paso 2: abrir "Umschreibung ausländische Fahrerlaubnis / Dienstfahrerlaubnis",
+          pulsar "+" en "(sonstige Staaten)" hasta 1, pulsar "Weiter"
+  Aviso:  pulsar "OK"
+  Paso 3: Standort (Höherweg 101) -> pulsar "Weiter"
+  Paso 4: "Terminvorschläge". Si dice "Keine Zeiten verfügbar" -> no hay citas.
 
-Uso:
+Uso local:
   pip install playwright && playwright install chromium
   export SMTP_USER="tu_correo@gmail.com"
-  export SMTP_PASS="contraseña_de_aplicación"   # no tu contraseña normal
+  export SMTP_PASS="contraseña_de_aplicación"
   export MAIL_TO="tu_correo@gmail.com"
-  python termin_watcher.py --debug     # una sola vuelta, con navegador visible
+  python termin_watcher.py --debug     # una vuelta con navegador visible
+  python termin_watcher.py --once      # una revisión (lo usa GitHub Actions)
   python termin_watcher.py             # modo continuo (cada 10 min)
 """
 import argparse
@@ -28,25 +34,25 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-URL = "https://termine.duesseldorf.de/select2?md=3"
+START_URL = "https://termine.duesseldorf.de/"
+# Respaldo: página del paso 3 (se usa solo si el recorrido normal falla)
+STEP3_URL = (
+    "https://termine.duesseldorf.de/location?mdt=402&select_cnc=1"
+    "&cnc-5871=1"
+)
 ANLIEGEN = "Umschreibung ausländischer Führerschein (sonstige Staaten)"
 
-# Frases que indican que NO hay citas (en minúsculas). Ajusta tras el primer --debug.
+# Frases que indican que NO hay citas (minúsculas)
 NO_SLOT_MARKERS = [
     "keine zeiten verfügbar",
-    "keine freien termine verfügbar",
-    "kein freier termin",
     "keine freien termine",
-    "keine termine",
-    "derzeit keine",
-    "zurzeit keine",
-    "nicht verfügbar",
-    "no appointment",
+    "keine termine verfügbar",
 ]
 
-INTERVAL_MIN = 10          # minutos entre revisiones (no bajes de 5)
+INTERVAL_MIN = 10          # minutos entre revisiones en modo continuo
 REALERT_AFTER_MIN = 60     # no repetir el mismo aviso antes de esto
 DEBUG_DIR = Path("debug")
+WEITER = re.compile(r"^\s*weiter\s*$", re.I)
 
 
 def log(msg):
@@ -76,67 +82,129 @@ def save_debug(page, tag):
     log(f"Guardado debug/{stamp}_{tag}.(png|html)")
 
 
+def wait_text(page, text, timeout=30000):
+    """Espera hasta que el texto visible de la página contenga `text`."""
+    page.wait_for_function(
+        "t => document.body.innerText.includes(t)", arg=text, timeout=timeout
+    )
+
+
+def click_weiter(page):
+    for getter in (
+        lambda: page.get_by_role("button", name=WEITER),
+        lambda: page.get_by_role("link", name=WEITER),
+        lambda: page.get_by_text(WEITER),
+    ):
+        loc = getter()
+        if loc.count():
+            loc.last.scroll_into_view_if_needed()
+            loc.last.click()
+            return
+    raise RuntimeError("No encontré el botón 'Weiter'")
+
+
+def click_ok(page):
+    for getter in (
+        lambda: page.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.I)),
+        lambda: page.get_by_role("link", name=re.compile(r"^\s*ok\s*$", re.I)),
+        lambda: page.get_by_text("OK", exact=True),
+    ):
+        loc = getter()
+        if loc.count():
+            loc.last.click()
+            return
+    raise RuntimeError("No encontré el botón 'OK' del aviso")
+
+
+def dismiss_cookies(page):
+    for name in ("Akzeptieren", "Alle akzeptieren", "Schließen", "Schliessen"):
+        btn = page.get_by_role("button", name=re.compile(f"^{name}$", re.I))
+        if btn.count():
+            try:
+                btn.first.click(timeout=1500)
+            except Exception:
+                pass
+
+
+def reach_step3(page, debug):
+    """Recorre los pasos 1 y 2 y el aviso hasta llegar al paso 3 (Standort)."""
+    # Paso 1
+    page.goto(START_URL, wait_until="domcontentloaded", timeout=60000)
+    wait_text(page, "Schritt 1")
+    dismiss_cookies(page)
+    page.get_by_text("Fahrerlaubnisbehörde", exact=True).first.click()
+
+    # Paso 2
+    wait_text(page, "Schritt 2")
+    row = (
+        page.locator("li, tr, div")
+        .filter(has_text=re.compile(r"Umschreibung ausländischer Führerschein \(sonstige Staaten\)"))
+        .filter(has=page.locator("button"))
+        .last
+    )
+    if not (row.count() and row.is_visible()):
+        # El bloque está cerrado: lo abrimos
+        page.get_by_text(re.compile(r"Umschreibung ausländische Fahrerlaubnis")).first.click()
+        row.wait_for(state="visible", timeout=10000)
+    row.locator("button").last.click()   # el último botón de la fila es el "+"
+    time.sleep(0.5)
+    if not re.search(r"(?<!\d)1(?!\d)", row.inner_text().replace("(sonstige Staaten)", "")):
+        log("Aviso: no pude confirmar que el contador quedó en 1")
+    if debug:
+        save_debug(page, "paso2")
+
+    click_weiter(page)
+
+    # Aviso emergente -> OK
+    wait_text(page, "Online-Terminanfrage", timeout=15000)
+    click_ok(page)
+
+    # Paso 3
+    wait_text(page, "Schritt 3")
+
+
 def check_once(pw, headless, debug):
     """Devuelve 'available', 'none' o 'unclear'."""
     browser = pw.chromium.launch(headless=headless)
     page = browser.new_context(locale="de-DE").new_page()
+    page.set_default_timeout(30000)
     try:
-        page.goto(URL, wait_until="networkidle", timeout=60000)
+        try:
+            reach_step3(page, debug)
+        except Exception as e:
+            log(f"Recorrido normal falló ({e}); pruebo la página del paso 3 directa")
+            save_debug(page, "fallo_recorrido")
+            page.goto(STEP3_URL, wait_until="domcontentloaded", timeout=60000)
+            wait_text(page, "Schritt 3")
 
-        # Cookies / avisos, si aparecen
-        for name in ("OK", "Akzeptieren", "Schließen", "Schliessen"):
-            btn = page.get_by_role("button", name=re.compile(f"^{name}$", re.I))
-            if btn.count():
-                try:
-                    btn.first.click(timeout=1500)
-                except Exception:
-                    pass
+        if debug:
+            save_debug(page, "paso3")
 
-        # Contenedor del Anliegen (el elemento más interno que contiene el texto y un control)
-        box = (
-            page.locator("li, div")
-            .filter(has_text=ANLIEGEN)
-            .filter(has=page.locator("button, input"))
-            .last
-        )
-        plus = box.get_by_role("button", name=re.compile(r"\+|hinzu|erhöh|mehr", re.I))
-        if plus.count():
-            plus.first.click()
-        else:
-            box.locator("button, input").first.click()
-
-        page.get_by_role("button", name=re.compile(r"weiter", re.I)).first.click()
-        page.wait_for_load_state("networkidle", timeout=60000)
-
-        # Paso 3 (Standort) -> paso 4 (Terminvorschläge)
-        for _ in range(3):
-            text = page.inner_text("body").lower()
-            if "schritt 4" in text or any(m in text for m in NO_SLOT_MARKERS):
-                break
-            loc = page.get_by_text(re.compile(r"höherweg", re.I))
-            if loc.count():
-                try:
-                    loc.first.click(timeout=3000)
-                except Exception:
-                    pass
-            weiter = page.get_by_role("button", name=re.compile(r"weiter", re.I))
-            if weiter.count():
-                weiter.first.click()
-                page.wait_for_load_state("networkidle", timeout=60000)
+        # Paso 3 -> Weiter -> Paso 4
+        click_weiter(page)
+        wait_text(page, "Schritt 4")
+        time.sleep(1)
 
         text = page.inner_text("body").lower()
         if debug:
-            save_debug(page, "resultado")
+            save_debug(page, "paso4")
 
-        # Página real sin citas: "Schritt 4: Terminvorschläge - Keine Zeiten verfügbar"
         if any(m in text for m in NO_SLOT_MARKERS):
             return "none"
         if "schritt 4" in text and "terminvorschl" in text:
+            save_debug(page, "posible_cita")
             return "available"
+
+        log("Página no reconocida. URL: " + page.url)
+        log("Texto (primeros 800 caracteres): " + text[:800].replace("\n", " | "))
+        save_debug(page, "no_reconocida")
         return "unclear"
     except Exception as e:
         log(f"Error durante la revisión: {e}")
         try:
+            log("URL actual: " + page.url)
+            log("Texto (primeros 800 caracteres): "
+                + page.inner_text("body")[:800].replace("\n", " | "))
             save_debug(page, "error")
         except Exception:
             pass
@@ -145,11 +213,19 @@ def check_once(pw, headless, debug):
         browser.close()
 
 
+def alert_mail():
+    send_mail(
+        "¡Posible cita disponible en Düsseldorf!",
+        f"Parece que hay citas para:\n{ANLIEGEN}\n\nEntra ya: {START_URL}\n"
+        "(Aviso automático; confirma en el portal, las citas se llenan rápido.)",
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--debug", action="store_true", help="una vuelta, navegador visible, guarda capturas")
     ap.add_argument("--test-mail", action="store_true", help="solo prueba el envío de correo")
-    ap.add_argument("--once", action="store_true", help="una sola revisión y termina (para GitHub Actions)")
+    ap.add_argument("--once", action="store_true", help="una sola revisión y termina (GitHub Actions)")
     args = ap.parse_args()
 
     if args.test_mail:
@@ -165,19 +241,11 @@ def main():
 
             if args.once:
                 if result == "available":
-                    send_mail(
-                        "¡Posible cita disponible en Düsseldorf!",
-                        f"Parece que hay citas para:\n{ANLIEGEN}\n\nEntra ya: {URL}\n"
-                        "(Aviso automático; confirma en el portal, las citas se llenan rápido.)",
-                    )
+                    alert_mail()
                 break
 
             if result == "available" and time.time() - last_alert > REALERT_AFTER_MIN * 60:
-                send_mail(
-                    "¡Posible cita disponible en Düsseldorf!",
-                    f"Parece que hay citas para:\n{ANLIEGEN}\n\nEntra ya: {URL}\n"
-                    "(Aviso automático; confirma en el portal, las citas se llenan rápido.)",
-                )
+                alert_mail()
                 last_alert = time.time()
                 unclear_streak = 0
             elif result == "unclear":
