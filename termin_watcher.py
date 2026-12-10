@@ -60,17 +60,25 @@ def log(msg):
 
 
 def send_mail(subject, body):
-    user = os.environ["SMTP_USER"]
-    pwd = os.environ["SMTP_PASS"]
-    to = os.environ.get("MAIL_TO", user)
+    user = os.environ["SMTP_USER"].strip()
+    pwd = "".join(os.environ["SMTP_PASS"].split())   # quita espacios y saltos de línea
+    to = os.environ.get("MAIL_TO", user).strip()
     host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.environ.get("SMTP_PORT", "465"))
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = user, to, subject
     msg.set_content(body)
-    with smtplib.SMTP_SSL(host, port) as s:
-        s.login(user, pwd)
-        s.send_message(msg)
+
+    # Primero SSL (465); si Gmail corta la conexión, STARTTLS (587)
+    try:
+        with smtplib.SMTP_SSL(host, 465, timeout=30) as s:
+            s.login(user, pwd)
+            s.send_message(msg)
+    except (smtplib.SMTPServerDisconnected, OSError) as e:
+        log(f"Puerto 465 falló ({e}); pruebo el 587")
+        with smtplib.SMTP(host, 587, timeout=30) as s:
+            s.starttls()
+            s.login(user, pwd)
+            s.send_message(msg)
     log(f"Correo enviado a {to}")
 
 
@@ -241,7 +249,12 @@ def main():
 
             if args.once:
                 if result == "available":
-                    alert_mail()
+                    try:
+                        alert_mail()
+                    except Exception as e:
+                        log(f"No pude enviar el correo: {e}")
+                    log("POSIBLE CITA: marco la ejecución como fallida para que GitHub también te avise")
+                    return 3
                 break
 
             if result == "available" and time.time() - last_alert > REALERT_AFTER_MIN * 60:
