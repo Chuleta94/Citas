@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/10 * * * *"   # cada 10 minutos (GitHub puede retrasarlo unos minutos)
   workflow_dispatch:          # permite lanzarlo a mano desde la pestaña Actions
+    inputs:
+      test_mail:
+        description: "Solo enviar un correo de prueba (no revisa el portal)"
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -21,7 +26,16 @@ jobs:
           pip install playwright
           playwright install --with-deps chromium
 
+      - name: Correo de prueba
+        if: ${{ github.event.inputs.test_mail == 'true' }}
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python termin_watcher.py --test-mail
+
       - name: Revisar citas
+        if: ${{ github.event.inputs.test_mail != 'true' }}
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
